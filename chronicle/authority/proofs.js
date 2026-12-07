@@ -2,6 +2,7 @@ import { authenticate, canonical, commitment, randomId, signed } from '../crypto
 import { existing, hex, must, numeric, shape, word } from '../input.js';
 import { elapsed, forward, validateInterval } from './intervals.js';
 import { log } from './audit.js';
+import { estimateSupport } from './reference.js';
 
 export function requestBody(input) {
   shape(input,['body','signature']);
@@ -20,6 +21,14 @@ export function liveEstimate(db, id, at) {
   const basis=JSON.parse(estimate.envelope).body.evidence;
   const active=basis.every(source=>db.one('SELECT disabled FROM endpoints WHERE id=?',source.station)?.disabled===null);
   must(active,410,'ESTIMATE_SOURCE_RETIRED');
+  const support=estimateSupport(db,estimate);
+  must(support.supported,410,'ESTIMATE_REFERENCE_UNSUPPORTED',{
+    quorum:support.quorum,
+    independentReferences:support.independentReferences,
+    references:support.references,
+    sharedReferences:support.sharedReferences,
+    ambiguousSources:support.ambiguousSources
+  });
   return estimate;
 }
 

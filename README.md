@@ -14,6 +14,15 @@ UTC 字段以 Unix 毫秒表达。到达、期限和持续时间由单调计数�
 
 管理员应为具有独立参考、网络与管理边界的时钟站登记不同 domain。每轮同一信任域只使用一个站。每站声明误差必须不少于部署时核实的下界。协议把从中心发出挑战到收到签名回应期间的全部时间作为可能网络和等待延迟，并加计固定误差和保守的短期漂移量。适用前提是配置中有至少 quorum 个独立可信物理时钟的声明包络实际 UTC，其余来源可不一致。域名称是管理员确认的边界，软件不能单凭不同域名证明时钟独立性。部署方需要独立监测时钟质量及平台的单调计数特性。
 
+### 参考线路变更
+
+机房迁移可能让登记在不同 domain 的两个站暂时接入同一参考。独立性的实际依据是参考线路（reference），而非域名：系统为每个站保存一条带生效时刻的参考事件时间线，登记时以其 domain 作为初始参考。管理员通过 `POST /v1/endpoints/{id}/reference` 办理变更，可带 `effectiveAt` 登记未来切换，或补登一条过去才发现的并线（标记 retroactive 并写入审计账）。同一站同一生效时刻不得重复登记，生效时刻不得早于该站的登记（enrollment）时刻，未来生效的事件还须晚于已登记的最后一个生效时刻。
+
+封存轮次时，每份读数按其挑战发送到应答接收的整个区间判定参考阶段：区间两端落在同一条参考上才标记 known 并记录该参考；只要区间内存在已登记的切换点，该读数无法辨认属于哪一阶段，标记 ambiguous，保留为历史材料但永远不能帮助达到 quorum。达到阈值的票数按**不同参考**计数，同一参考上的多个站只提供一票（其区间取重叠部分），因此不同 domain 也不能凑出虚假的多数。
+
+轮次封存后仍会用当前登记的时间线重新核算其估计是否还有独立支撑。补登并线后若发现某份估计的来源在实际采样时已共用参考，该估计立即不能用于新的证明或准入（错误 `ESTIMATE_REFERENCE_UNSUPPORTED`，readiness 给出 `estimate_reference_unsupported` 及共用参考的站），历史签名与已交付决定仍可离线复核。能从其他读数得到独立支撑的演练不受影响、继续办理。离线证据包附带封存当时已登记的参考依据（basis，按登记时间截取），审核员据此按当时的依据复算，再通过当前 readiness/状态接口查出某估计为何不能用于当前签发；无法辨认阶段的读数作为 excludedSamples 一并归档。
+
+
 达到阈值的重叠范围可能不相连。签发区间覆盖全部有足够支持的点，而不挑一个最窄片段。宽度超过轮次要求或无重叠，轮次以拒绝终结。可信站被停用后，引用它的估计不同于历史证据，不可用于新的签发或准入，直到使用独立新来源封存新轮。
 
 签名封装是 body 和 signature。签名字节为 UTF-8 的 `chronicle/v1/<域>`、换行和规范 JSON（对象键递归排序，数组顺序保留）。签名域分别为 sample、estimate、proof-request、time-proof、exercise-access、decision。公钥采用 Ed25519 SPKI DER 的 base64url 编码；签名使用无填充的 base64url；随机挑战、来件及承诺摘要使用小写十六进制。凭据经 `Authorization: Bearer` 提交，JSON 请求使用 application/json。
@@ -25,6 +34,8 @@ UTC 字段以 Unix 毫秒表达。到达、期限和持续时间由单调计数�
 | 管理员 | POST /v1/staff | id、role（operator、reviewer 或 auditor） |
 | 管理员 | POST /v1/endpoints | id、kind（station 或 terminal）、publicKey。站点另填 domain 和 maxError |
 | 管理员 | POST /v1/endpoints/{id}/disable | 退出来源或工位的现行业务 |
+| 管理员 | POST /v1/endpoints/{id}/reference | reference 及可选 effectiveAt，登记参考线路切换或补登并线 |
+| 管理 | GET /v1/endpoints/{id}/reference | 查询该站参考事件时间线（支持 limit） |
 | 运维 | POST /v1/rounds | quorum、windowMs、maxRtt、maxWidth |
 | 运维 | POST /v1/rounds/{id}/challenge | station，为轮次内一个独立域建立挑战 |
 | 运维 | POST /v1/rounds/{id}/seal | 验证区间提交后封存轮次 |
@@ -43,4 +54,4 @@ UTC 字段以 Unix 毫秒表达。到达、期限和持续时间由单调计数�
 
 通过 `node chronicle/cli.js` 使用客户端。联网动作读取 CHRONICLE_URL 和 CHRONICLE_TOKEN。open 需要参数文件，字段为 options（轮次请求）和 stations（站点 ID 列表）。status 和 seal 后接轮次 ID。station 后接站点 ID 与认证的毫秒误差，使用 CHRONICLE_CLIENT_KEY 中的 Ed25519 私钥并从本地可信 UTC 采样。admit 读取工位参数文件，包含 id、authority（固定中心公钥）、round、maxWidth、exercise、service、request，也需要 CHRONICLE_CLIENT_KEY。命令只返回经验证的数据，秘密由进程管理器传入。
 
-管理员或审计员可查询 GET /v1/audit（after、limit 分页）、/v1/integrity、/v1/rounds/{id}/evidence 和 /v1/proofs/{id}/archive。verify 动作离线读取三份 JSON，依次为轮次证据、含 publicKey 的中心信任文件、以站点标识为键且值含 publicKey、domain、maxError 的历史信任表。可以在最后增加证明归档文件，复算它的上游区间及已签名的准入决定。离线核验只证明历史记录的签名与推导一致，不把它当作现行许可。审计链末端承诺应另行留存，用来核对整个尾部丢失；综合完整性检查验证实际签名、证据来源、时间及判定。
+管理员或审计员可查询 GET /v1/audit（after、limit 分页）、/v1/integrity、/v1/rounds/{id}/evidence 和 /v1/proofs/{id}/archive。verify 动作离线读取三份 JSON，依次为轮次证据、含 publicKey 的中心信任文件、以站点标识为键且值含 publicKey、domain、maxError 的历史信任表。可以在最后增加证明归档文件，复算它的上游区间及已签名的准入决定。轮次证据包含封存当时登记的参考依据 basis、每份已知读数的 reference/phase 以及未能归因阶段的 excludedSamples；离线核验只按封存时的依据确认签名与推导一致（historically_verified），不把它当作现行许可。某估计当前能否再签发，以 GET /v1/rounds/{id}/readiness/{terminal} 的 referenceSupport 和证明接口的 ESTIMATE_REFERENCE_UNSUPPORTED 为准。审计链末端承诺应另行留存，用来核对整个尾部丢失；综合完整性检查验证实际签名、证据来源、时间、判定及参考时间线。

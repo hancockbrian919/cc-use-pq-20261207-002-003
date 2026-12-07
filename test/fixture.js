@@ -73,6 +73,9 @@ export async function fixture(t){
   const submit=(target,utc,error)=>req(target.station,'station/readings','POST',reading(target,utc,error));
   const seal=round=>req('watch','rounds/'+round.id+'/seal','POST');
   const disabled=name=>req('admin','endpoints/'+name+'/disable','POST');
+  const reference=(name,ref,effectiveAt)=>req('admin','endpoints/'+name+'/reference','POST',
+    effectiveAt===undefined?{reference:ref}:{reference:ref,effectiveAt});
+  const referenceHistory=name=>req('audit','endpoints/'+name+'/reference');
   async function setClock(changes={},sources=['north','south']){
     const round=await create(changes);
     const samples=[];
@@ -113,7 +116,7 @@ export async function fixture(t){
     return entries;
   };
   return {root,location,admin,auditSecret,authority,authorityPublic,base,tokens,endpoints,roster,enroll,
-    req,link,create,challenge,reading,submit,seal,disabled,setClock,requestProof,proof,propose,approve,
+    req,link,create,challenge,reading,submit,seal,disabled,reference,referenceHistory,setClock,requestProof,proof,propose,approve,
     requestAccess,access,edge,stationClient,audit,
     operator:()=>roundOperator(link('watch')),tick:()=>tick,advance:time=>{tick+=time;},
     stop:()=>service.close(),address:()=>service.url,epoch:()=>service.epoch,

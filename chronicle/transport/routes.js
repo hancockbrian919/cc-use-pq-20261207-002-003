@@ -6,6 +6,7 @@ import { audit,history } from '../authority/audit.js';
 import { exportBundle,proofArchive } from '../authority/bundle.js';
 import { integrity } from '../authority/integrity.js';
 import { preview,readiness,recentRounds,stationSummary } from '../authority/inspection.js';
+import { recordReferenceChange,referenceHistory } from '../authority/reference.js';
 import { must, numeric } from '../input.js';
 
 const id = '([a-z][a-z0-9-]{0,47})';
@@ -28,6 +29,10 @@ export function routes(ctx) {
     route('POST','/staff',['admin'],({actor,body,at})=>staff(ctx,actor,body,at),{json:true}),
     route('POST','/endpoints',['admin'],({actor,body,at})=>enroll(ctx,actor,body,at),{json:true}),
     route('POST','/endpoints/'+id+'/disable',['admin'],({actor,args:[name],at})=>disable(ctx,actor,name,at)),
+    route('POST','/endpoints/'+id+'/reference',['admin'],({actor,args:[name],body,at})=>
+      recordReferenceChange(ctx,actor,name,body,at),{json:true}),
+    route('GET','/endpoints/'+id+'/reference',managers,({args:[name],url})=>
+      referenceHistory(ctx,name,param(url,'limit',50)),{query:['limit']}),
     route('GET','/endpoints',managers,()=>activeRoster(ctx.db)),
     route('GET','/rounds',managers,({url,at})=>
       recentRounds(ctx.db,at,param(url,'limit',50),param(url,'epoch',0)),{query:['limit','epoch']}),

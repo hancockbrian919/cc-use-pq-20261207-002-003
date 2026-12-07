@@ -2,6 +2,7 @@ import { authenticate, canonical, commitment } from '../crypto.js';
 import { must } from '../input.js';
 import { verdict } from './exercises.js';
 import { elapsed, evidenceInterval, forward, quorumEnvelope } from './intervals.js';
+import { referenceGroups, stationTimeline } from './reference.js';
 
 function check(condition, kind, subject) {
   must(condition,500,'INTEGRITY_FAILURE',{kind,subject});
@@ -33,13 +34,31 @@ function verifyEstimate(db,publicMaterial,item) {
     const row=db.one(`SELECT c.station,c.domain,c.sent,r.received,r.low,r.high FROM readings r
       JOIN challenges c ON c.challenge=r.challenge WHERE c.round=? AND r.digest=?`,item.round,source.digest);
     check(row?.station===source.station && row.domain===source.domain && row.sent===source.sent && row.received===source.received,'estimate_evidence',item.round);
-    return forward({lower:row.low,upper:row.high},elapsed(row.received,item.sealed));
+    check(source.reference && typeof source.reference==='string','estimate_reference_tag',item.round);
+    return {reference:source.reference,
+      lower:forward({lower:row.low,upper:row.high},elapsed(row.received,item.sealed)).lower,
+      upper:forward({lower:row.low,upper:row.high},elapsed(row.received,item.sealed)).upper};
   });
-  check(new Set(body.evidence.map(source=>source.domain)).size===samples.length,
-    'estimate_diversity',item.round);
-  const envelopeBounds=quorumEnvelope(samples,item.quorum,item.max_width);
+  const groups=referenceGroups(samples);
+  check(groups.length===new Set(samples.map(sample=>sample.reference)).size,
+    'estimate_reference_groups',item.round);
+  const envelopeBounds=quorumEnvelope(groups.map(({lower,upper})=>({lower,upper})),item.quorum,item.max_width);
   check(envelopeBounds.ok && envelopeBounds.lower===item.low && envelopeBounds.upper===item.high,
     'estimate_interval',item.round);
+}
+
+function verifyReferenceTimeline(db) {
+  const stations=db.rows("SELECT id,enrolled,reference FROM endpoints WHERE kind='station'");
+  for (const station of stations) {
+    const timeline=stationTimeline(db,station.id);
+    check(timeline.length>=1,'reference_timeline_present',station.id);
+    check(timeline[0].effectiveAt===station.enrolled,'reference_timeline_origin',station.id);
+    for(let index=1;index<timeline.length;index++){
+      check(timeline[index].effectiveAt>timeline[index-1].effectiveAt,
+        'reference_timeline_order',station.id);
+    }
+    check(station.reference===timeline.at(-1).reference,'reference_timeline_current',station.id);
+  }
 }
 
 function verifyProof(db,material,item) {
@@ -74,6 +93,7 @@ function verifyAccess(material,row) {
 
 export function integrity(db,material) {
   check(db.rows('PRAGMA foreign_key_check').length===0,'foreign_keys','db');
+  verifyReferenceTimeline(db);
   const readings=db.rows(`SELECT x.*,c.station,c.round,c.domain,c.sent,r.epoch,r.expires,r.max_rtt FROM readings x
     JOIN challenges c ON c.challenge=x.challenge JOIN rounds r ON r.id=c.round`);
   for (const row of readings) verifySample(db,row);

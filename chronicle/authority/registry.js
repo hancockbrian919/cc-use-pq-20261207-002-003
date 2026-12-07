@@ -1,6 +1,7 @@
 import { credential, hash, publicKey } from '../crypto.js';
 import { existing, must, numeric, shape, word } from '../input.js';
 import { log } from './audit.js';
+import { initialReference } from './reference.js';
 
 const tokenPattern = /^[A-Za-z0-9_-]{32,128}$/;
 const validToken = input => typeof input === 'string' && tokenPattern.test(input);
@@ -46,22 +47,28 @@ export function staff(ctx, actor, body, now) {
 
 export function enroll(ctx, actor, body, now) {
   const { db, auditKey }=ctx;
-  shape(body,['id','kind','publicKey'],['domain','maxError']);
+  shape(body,['id','kind','publicKey'],['domain','maxError','reference']);
   const id = word(body.id,'endpoint');
   must(['station','terminal'].includes(body.kind),422,'INVALID_ENDPOINT_KIND');
+  let reference = null;
   if (body.kind === 'station') {
     word(body.domain,'domain');
     numeric(body.maxError,'maxError',1,2000);
+    if (body.reference !== undefined) reference = word(body.reference,'reference');
   } else {
-    must(body.domain===undefined && body.maxError===undefined,422,'UNEXPECTED_STATION_FIELDS');
+    must(body.domain===undefined && body.maxError===undefined && body.reference===undefined,
+      422,'UNEXPECTED_STATION_FIELDS');
   }
   publicKey(body.publicKey);
   must(!db.one('SELECT 1 FROM endpoints WHERE id=? OR public_key=?',id,body.publicKey),409,'ENDPOINT_EXISTS');
   const token = credential();
-  db.write(`INSERT INTO endpoints(id,kind,domain,public_key,token,enrolled,max_error)
-    VALUES (?,?,?,?,?,?,?)`,id,body.kind,body.domain??null,body.publicKey,hash(token),now,body.maxError??null);
-  log(db,auditKey,now,actor.id,'endpoint.enrolled',id,{kind:body.kind,domain:body.domain??null});
-  return {id,kind:body.kind,domain:body.domain??null,token};
+  const initial = reference ?? body.domain ?? null;
+  db.write(`INSERT INTO endpoints(id,kind,domain,reference,public_key,token,enrolled,max_error)
+    VALUES (?,?,?,?,?,?,?,?)`,id,body.kind,body.domain??null,initial,body.publicKey,hash(token),now,body.maxError??null);
+  if (body.kind === 'station') initialReference(db,id,initial,now,actor.id);
+  log(db,auditKey,now,actor.id,'endpoint.enrolled',id,
+    {kind:body.kind,domain:body.domain??null,reference:initial});
+  return {id,kind:body.kind,domain:body.domain??null,reference:initial,token};
 }
 
 export function endpoint(db,id,kind) {
@@ -80,8 +87,8 @@ export function disable(ctx, actor, id, now) {
 }
 
 export function activeRoster(db) {
-  return db.rows('SELECT id,kind,domain,enrolled,disabled,max_error FROM endpoints ORDER BY kind,id').map(row=>({
-    id:row.id,kind:row.kind,domain:row.domain,enrolledAt:row.enrolled,disabledAt:row.disabled,
-    maximumError:row.max_error
+  return db.rows('SELECT id,kind,domain,reference,enrolled,disabled,max_error FROM endpoints ORDER BY kind,id').map(row=>({
+    id:row.id,kind:row.kind,domain:row.domain,currentReference:row.reference,enrolledAt:row.enrolled,
+    disabledAt:row.disabled,maximumError:row.max_error
   }));
 }

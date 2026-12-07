@@ -10,11 +10,21 @@ CREATE TABLE endpoints(
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK(kind IN ('station','terminal')),
   domain TEXT,
+  reference TEXT,
   public_key TEXT UNIQUE NOT NULL,
   token TEXT UNIQUE NOT NULL,
   enrolled INTEGER NOT NULL,
   disabled INTEGER,
   max_error INTEGER
+) STRICT;
+CREATE TABLE reference_events(
+  seq INTEGER PRIMARY KEY,
+  station TEXT NOT NULL REFERENCES endpoints(id),
+  effective_at INTEGER NOT NULL,
+  reference TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  actor TEXT NOT NULL,
+  UNIQUE(station,effective_at)
 ) STRICT;
 CREATE TABLE epochs(
   id INTEGER PRIMARY KEY,
@@ -97,5 +107,29 @@ CREATE TABLE ledger(
   previous TEXT NOT NULL,
   mac TEXT NOT NULL UNIQUE
 ) STRICT;
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 `;
+
+export function migrateFromVersionOne(db) {
+  db.exec(`
+    ALTER TABLE endpoints ADD COLUMN reference TEXT;
+    CREATE TABLE reference_events(
+      seq INTEGER PRIMARY KEY,
+      station TEXT NOT NULL REFERENCES endpoints(id),
+      effective_at INTEGER NOT NULL,
+      reference TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      actor TEXT NOT NULL,
+      UNIQUE(station,effective_at)
+    ) STRICT;
+  `);
+  const stations = db.prepare("SELECT id,domain,enrolled FROM endpoints WHERE kind='station'").all();
+  const seed = db.prepare(
+    'INSERT INTO reference_events(station,effective_at,reference,created_at,actor) VALUES (?,?,?,?,?)'
+  );
+  for (const station of stations) {
+    db.prepare('UPDATE endpoints SET reference=? WHERE id=?').run(station.domain, station.id);
+    seed.run(station.id, station.enrolled, station.domain, station.enrolled, 'admin');
+  }
+  db.exec('PRAGMA user_version=2;');
+}

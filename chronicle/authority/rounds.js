@@ -3,6 +3,7 @@ import { hex, existing, must, numeric, shape, timestamp, word } from '../input.j
 import { elapsed, evidenceInterval, forward, quorumEnvelope } from './intervals.js';
 import { log } from './audit.js';
 import { endpoint } from './registry.js';
+import { classifyReading, estimateSupport, referenceGroups } from './reference.js';
 
 export function roundRow(db,id) {
   return existing(db.one('SELECT * FROM rounds WHERE id=?',hex(id,'round')),404,'ROUND_UNKNOWN');
@@ -105,9 +106,30 @@ export function collect(ctx,actor,input,at) {
 }
 
 export function usableSamples(db,round) {
-  return db.rows(`SELECT c.station,c.domain,c.sent,e.disabled,r.* FROM readings r JOIN challenges c
+  const rows=db.rows(`SELECT c.station,c.domain,c.sent,e.disabled,r.* FROM readings r JOIN challenges c
     ON c.challenge=r.challenge JOIN endpoints e ON e.id=c.station WHERE c.round=? AND e.disabled IS NULL
     ORDER BY c.station`,round);
+  return rows.map(row=>({...row,phase:classifyReading(db,row.station,row.sent,row.received)}));
+}
+
+function projectedSamples(db,id,at) {
+  return usableSamples(db,id).map(item=>({
+    ...item,
+    interval:forward({lower:item.low,upper:item.high},elapsed(item.received,at))
+  }));
+}
+
+function supportedEnvelope(samples,quorum,maxWidth) {
+  const known=samples.filter(sample=>!sample.phase.ambiguous);
+  const ambiguous=samples.filter(sample=>sample.phase.ambiguous);
+  const groups=referenceGroups(known.map(sample=>({
+    reference:sample.phase.reference,
+    lower:sample.interval.lower,
+    upper:sample.interval.upper,
+    station:sample.station
+  })));
+  const result=quorumEnvelope(groups.map(({lower,upper})=>({lower,upper})),quorum,maxWidth);
+  return {result,known,ambiguous,groups};
 }
 
 export function closeRound(ctx,actor,id,at) {
@@ -116,25 +138,49 @@ export function closeRound(ctx,actor,id,at) {
   const old=db.one('SELECT * FROM estimates WHERE round=?',id);
   if (old) return {estimate:JSON.parse(old.envelope),repeated:true};
   live(db,row,at);
-  const samples=usableSamples(db,id);
-  const intervals=samples.map(item=>forward({lower:item.low,upper:item.high},elapsed(item.received,at)));
-  const result=quorumEnvelope(intervals,row.quorum,row.max_width);
+  const samples=projectedSamples(db,id,at);
+  const {result,known,ambiguous,groups}=supportedEnvelope(samples,row.quorum,row.max_width);
   if (!result.ok) {
     db.write("UPDATE rounds SET state='rejected' WHERE id=?",id);
-    log(db,auditKey,at,actor.id,'round.rejected',id,{reason:result.reason,highest:result.highest});
-    return {state:'rejected',reason:result.reason,highest:result.highest};
+    log(db,auditKey,at,actor.id,'round.rejected',id,{
+      reason:result.reason,highest:result.highest,
+      independentReferences:groups.length,
+      ambiguous:ambiguous.map(sample=>({station:sample.station,before:sample.phase.before,after:sample.phase.after}))
+    });
+    return {state:'rejected',reason:result.reason,highest:result.highest,
+      independentReferences:groups.length,
+      ambiguousReadings:ambiguous.map(sample=>({
+        station:sample.station,sent:sample.sent,received:sample.received,
+        before:sample.phase.before,after:sample.phase.after
+      }))};
   }
+  const evidence=known.map(sample=>({
+    station:sample.station,domain:sample.domain,reference:sample.phase.reference,phase:'known',
+    digest:sample.digest,sent:sample.sent,received:sample.received
+  }));
   const body={round:id,epoch:db.epoch,lower:result.lower,upper:result.upper,
     quorum:row.quorum,maxRtt:row.max_rtt,maxWidth:row.max_width,sealedAt:at,roundEndsAt:row.expires,
-    evidence:samples.map(sample=>({station:sample.station,domain:sample.domain,digest:sample.digest,
-      sent:sample.sent,received:sample.received}))};
+    evidence};
   const estimate=signed(authority,'estimate',body);
   const digest=commitment(estimate);
   db.write('INSERT INTO estimates VALUES (?,?,?,?,?,?,?)',
     id,canonical(estimate),digest,result.lower,result.upper,at,at+15000);
   db.write("UPDATE rounds SET state='sealed' WHERE id=?",id);
-  log(db,auditKey,at,actor.id,'round.sealed',id,{digest,quorum:row.quorum,sources:samples.length});
+  log(db,auditKey,at,actor.id,'round.sealed',id,{
+    digest,quorum:row.quorum,
+    independentReferences:groups.length,
+    references:groups.map(group=>group.reference),
+    ambiguous:ambiguous.map(sample=>({station:sample.station,before:sample.phase.before,after:sample.phase.after}))
+  });
   return {estimate,repeated:false};
+}
+
+export function estimateSupportView(db,estimate) {
+  const support=estimateSupport(db,estimate);
+  const disabled=JSON.parse(estimate.envelope).body.evidence
+    .filter(source=>db.one('SELECT disabled FROM endpoints WHERE id=?',source.station)?.disabled!==null)
+    .map(source=>source.station);
+  return {...support,disabledStations:disabled};
 }
 
 export function roundStatus(db,id) {
@@ -142,9 +188,17 @@ export function roundStatus(db,id) {
   const inputs=db.rows(`SELECT c.station,c.domain,c.sent,r.received,r.digest,e.disabled FROM challenges c
     JOIN endpoints e ON e.id=c.station LEFT JOIN readings r ON r.challenge=c.challenge
     WHERE c.round=? ORDER BY c.station`,id);
-  const sealed=db.one('SELECT envelope FROM estimates WHERE round=?',id);
-  return {...roundView(round),inputs:inputs.map(item=>({
-    station:item.station,domain:item.domain,answered:item.digest!==null,digest:item.digest,
-    roundTrip:item.received===null?null:item.received-item.sent,disabled:item.disabled!==null
-  })),estimate:sealed?JSON.parse(sealed.envelope):null};
+  const sealed=db.one('SELECT * FROM estimates WHERE round=?',id);
+  const view={...roundView(round),inputs:inputs.map(item=>{
+    const phase=item.digest===null?null:
+      classifyReading(db,item.station,item.sent,item.received);
+    return {
+      station:item.station,domain:item.domain,answered:item.digest!==null,digest:item.digest,
+      sent:item.sent,
+      roundTrip:item.received===null?null:item.received-item.sent,disabled:item.disabled!==null,
+      phase:phase?.phase??null,reference:phase?.reference??null
+    };
+  }),estimate:sealed?JSON.parse(sealed.envelope):null};
+  if (sealed) view.support=estimateSupportView(db,sealed);
+  return view;
 }
